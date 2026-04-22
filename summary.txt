@@ -1,0 +1,222 @@
+DOCLING SERVER — SOURCE CODE SUMMARY
+=====================================
+
+OVERVIEW
+--------
+A FastAPI HTTP server that exposes docling's document parsing and OCR capabilities
+as a REST API. Clients (your future FE/BE app) send files over HTTP and get back
+markdown text or structured JSON. The server is designed to run on a GPU-equipped
+machine for fast OCR; it also works on CPU.
+
+
+PROJECT STRUCTURE
+-----------------
+src/server/
+    main.py                  — FastAPI app entry point
+    config.py                — Configuration (env vars / .env file)
+    routers/
+        health.py            — Health check endpoints
+        documents.py         — Document conversion/parsing endpoints
+    services/
+        docling_service.py   — Wraps docling library logic
+
+tests/
+    conftest.py              — Shared pytest fixtures
+    unit/
+        test_config.py       — Tests for Settings class
+        test_docling_service.py — Tests for DoclingService logic
+    integration/
+        test_health.py       — Tests for /health and /ready endpoints
+        test_documents.py    — Tests for /convert and /parse endpoints
+
+
+SOURCE FILES
+------------
+
+1. src/server/config.py
+   ----------------------
+   Defines a Settings class using pydantic-settings. All config values can be
+   overridden via environment variables prefixed with SERVER_ or via a .env file.
+
+   Fields and defaults:
+     SERVER_HOST             = "0.0.0.0"     (listen on all interfaces)
+     SERVER_PORT             = 8000
+     SERVER_LOG_LEVEL        = "info"
+     SERVER_MAX_FILE_SIZE_MB = 50            (upload size limit)
+
+   A global `settings` instance is created at import time and shared across the app.
+
+
+2. src/server/services/docling_service.py
+   ----------------------------------------
+   The only place where the docling library is touched. Everything else in the
+   server talks to this class instead of docling directly — this makes the rest
+   easy to test by swapping in a mock.
+
+   Class: DoclingService
+     __init__()
+       Creates a DocumentConverter on startup.
+
+     convert_to_markdown(file_bytes, filename) -> str
+       Saves the uploaded bytes to a temp file (keeps the original extension so
+       docling can detect the format), calls DocumentConverter.convert(), returns
+       the document as a markdown string. The temp file is always deleted
+       afterwards, even if conversion raises an error.
+
+     extract_structured(file_bytes, filename, template) -> Any
+       Same temp-file approach, but uses DocumentExtractor with a Pydantic model
+       as a template. Docling reads the document and attempts to fill the model's
+       fields from the content. Returns the populated model instance.
+
+
+3. src/server/routers/health.py
+   ------------------------------
+   Two simple endpoints with no file I/O or dependencies.
+
+   GET /health
+     Always returns {"status": "ok"}. Used by load balancers / uptime monitors
+     to check if the process is alive.
+
+   GET /ready
+     Returns {"status": "ready", "gpu": true/false}. The gpu field reflects
+     whether torch.cuda.is_available() is True — useful for confirming the GPU
+     server is actually using the GPU.
+
+
+4. src/server/routers/documents.py
+   -----------------------------------
+   The main API surface. All routes are prefixed with /documents.
+
+   Dependency injection: get_docling_service() is a FastAPI dependency that
+   creates a DoclingService. Tests override this with a mock so no real docling
+   inference runs during testing.
+
+   POST /documents/convert
+     Input : multipart file upload (PDF or image)
+     Output: {"markdown": "...", "filename": "..."}
+
+     Flow:
+       1. Read uploaded file bytes.
+       2. Reject if file is empty (422) or over the size limit (413).
+       3. Call service.convert_to_markdown() and return the result.
+
+   POST /documents/parse
+     Input : multipart file upload + optional `schema` form field (JSON string)
+     Output: structured JSON dict (or {"markdown": "..."} if no schema given)
+
+     Flow:
+       1. Read uploaded file bytes. Same size/empty checks as /convert.
+       2. If no schema: fall back to plain markdown conversion.
+       3. If schema provided: parse the JSON, build a dynamic Pydantic model
+          from its `properties`, call service.extract_structured(), return the
+          model as a dict.
+
+     The schema format expected:
+       {"properties": {"field1": {}, "field2": {}, ...}}
+     All fields are treated as strings. This is intentionally simple — a more
+     complex schema system can be added later.
+
+
+5. src/server/main.py
+   --------------------
+   Creates the FastAPI app, attaches both routers, and defines a lifespan
+   context manager (startup/shutdown hooks). The lifespan is minimal right now
+   — docling loads its ML models lazily on the first request.
+
+   To start the server:
+     uv run uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload
+
+
+TEST FILES
+----------
+
+6. tests/conftest.py
+   -------------------
+   Shared fixtures available to all tests automatically (pytest picks them up).
+
+   mock_docling_service
+     A MagicMock that mimics DoclingService. Pre-configured to return sensible
+     fake values so tests don't need to set up mocks from scratch.
+
+   app_client
+     A FastAPI TestClient where the real DoclingService dependency is replaced
+     with mock_docling_service. No actual docling/GPU inference happens.
+     Dependency override is cleaned up after each test.
+
+   real_app_client
+     A TestClient that uses the real DoclingService. Available for smoke tests
+     that want to run actual inference (not used in the current test suite).
+
+   sample_pdf_bytes / sample_image_bytes
+     Tiny valid binary files (a 1-page blank PDF and a 1x1 PNG) for upload
+     tests. They're real file formats so FastAPI's file parsing doesn't reject
+     them, but small enough that tests are fast.
+
+
+7. tests/unit/test_config.py
+   ---------------------------
+   Tests the Settings class in isolation using pytest's monkeypatch to set
+   environment variables within a test without affecting other tests.
+
+   - Checks all default values are correct.
+   - Checks that SERVER_PORT, SERVER_LOG_LEVEL, SERVER_MAX_FILE_SIZE_MB, and
+     SERVER_HOST can be overridden via env vars.
+
+
+8. tests/unit/test_docling_service.py
+   --------------------------------------
+   Tests DoclingService logic without starting an HTTP server and without
+   running real docling inference (converters are patched).
+
+   - convert_to_markdown returns the string from the converter's markdown export.
+   - Temp file is deleted after successful conversion.
+   - Temp file is deleted even when the converter raises an exception.
+   - extract_structured calls DocumentExtractor and returns its result.
+   - Temp file is deleted after successful extraction.
+
+
+9. tests/integration/test_health.py
+   ------------------------------------
+   HTTP-level tests via TestClient (mocked service).
+
+   - GET /health returns 200 and {"status": "ok"}.
+   - GET /ready returns 200 with both "status" and "gpu" keys present.
+
+
+10. tests/integration/test_documents.py
+    ----------------------------------------
+    HTTP-level tests for the two document endpoints (mocked service).
+
+    /convert tests:
+      - Valid PDF upload returns 200 with markdown and filename.
+      - Empty file returns 422.
+      - File over size limit returns 413.
+      - Missing file field returns 422.
+
+    /parse tests:
+      - Upload without schema returns markdown dict.
+      - Upload with valid schema returns structured JSON.
+      - Malformed JSON schema returns 422.
+      - Schema without "properties" key returns 422.
+      - Empty file returns 422.
+
+
+HOW TO RUN
+----------
+Install (PC with GPU):
+  uv sync --extra gpu --extra dev
+
+Install (laptop, CPU only):
+  uv sync --extra dev
+
+Run server:
+  uv run uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload
+
+Run tests:
+  uv run pytest                    # all tests
+  uv run pytest tests/unit         # unit only
+  uv run pytest tests/integration  # integration only
+
+Lint / format:
+  uv run ruff format .
+  uv run ruff check .

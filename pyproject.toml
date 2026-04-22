@@ -1,9 +1,58 @@
 [project]
-name = "docling-test"
+name = "docling-server"
 version = "0.1.0"
-description = "Add your description here"
+description = "Docling FastAPI server for document parsing and OCR"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "docling[vlm]>=2.89.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "python-multipart>=0.0.20",
+    "pydantic-settings>=2.0.0",
 ]
+
+[project.optional-dependencies]
+# PC (GPU): uv sync --extra gpu --extra dev
+# Laptop (CPU): uv sync --extra dev  (torch resolved from PyPI, works on CPU)
+gpu = [
+    "torch>=2.11.0",
+    "torchvision>=0.26.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "anyio[trio]>=4.0.0",
+    "httpx>=0.28.0",
+    "pytest-anyio>=0.0.0",
+    "ruff>=0.11.0",
+    "pyright>=1.1.0",
+]
+
+# Single source entry per package — no conflicting indexes in the lockfile.
+# When --extra gpu is active: CUDA wheels from pytorch-cu128.
+# Otherwise: torch resolved from PyPI via docling's transitive dependency.
+[tool.uv.sources]
+torch = { index = "pytorch-cu128", extra = "gpu" }
+torchvision = { index = "pytorch-cu128", extra = "gpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/server"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
